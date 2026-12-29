@@ -1,0 +1,40 @@
+name: Grafana recovery
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check scrape, failure and recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GRAFANA_PASSWORD="$(openssl rand -hex 24)"
+          trap 'docker compose down --volumes' EXIT
+          docker compose config --quiet
+          docker compose up -d
+          wait_for_sample() {
+            local expected=$1
+            for n in {1..45}; do
+              if curl -fs --max-time 3 -G http://127.0.0.1:9090/api/v1/query \
+                --data-urlencode 'query=up{job="grafana"}' |
+                jq -e --arg expected "$expected" '.status=="success" and (.data.result|length)==1 and .data.result[0].value[1]==$expected' >/dev/null; then
+                echo "Grafana scrape = $expected at $(date -u +%T)"
+                return 0
+              fi
+              sleep 2
+            done
+            docker compose ps -a
+            return 1
+          }
+          wait_for_sample 1
+          docker compose stop grafana
+          wait_for_sample 0
+          docker compose start grafana
+          wait_for_sample 1
+          curl -fsS http://127.0.0.1:3000/api/health | jq -e '.database=="ok"'
